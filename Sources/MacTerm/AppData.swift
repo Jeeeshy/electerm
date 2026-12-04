@@ -33,7 +33,7 @@ enum AppData {
             try? fm.removeItem(at: temp.appendingPathComponent(name))
         }
     }
-    static func prepare() throws {
+    static func prepare(at folder: URL = Self.folder) throws {
         try prepareFolders(at: folder)
         let lock = Darwin.open(folder.path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW)
         guard lock >= 0 else { throw POSIXError(.EACCES) }

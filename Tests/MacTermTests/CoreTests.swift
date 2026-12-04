@@ -197,30 +197,54 @@ import Testing
         #expect(!session.loadingDirectory && session.entries.id == cached)
     }
 
-    @Test(.enabled(if: FileManager.default.isExecutableFile(atPath: "/usr/libexec/sftp-server"))) func testDirectoryChannelReusesSubsystemAfterMissingDirectory() throws {
+    @Test(.enabled(if: FileManager.default.isExecutableFile(atPath: "/usr/libexec/sftp-server"))) func testDirectoryOperationsReleaseIdleSubsystem() throws {
         let server = "/usr/libexec/sftp-server"
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
         defer { try? FileManager.default.removeItem(at: dir) }
-        var opens = 0
+        weak var last: SFTP?
         let channel = DirectoryChannel { _ in
-            opens += 1
-            return try SFTP(executable: server, arguments: ["-d", dir.path])
+            let client = try SFTP(executable: server, arguments: ["-d", dir.path])
+            last = client
+            return client
         }
         let home = try channel.withClient { try $0.resolve(".") }
         #expect(throws: (any Error).self) { try channel.withClient { try $0.list("missing") } }
         #expect(try channel.withClient { try $0.list(".").0 } == home)
-        #expect(opens == 1)
+        #expect(last == nil)
     }
 
-    @Test func compactServerSummary() {
-        let sample = ServerSummary("disk 524288 1048576\nusers root×2 alice×1\nuptime 90061\n")
+    @Test func compactServerSummary() throws {
+        let sample = ServerSummary("disk 524288 1048576\nusers root(×2) alice(×1)\nuptime 90061\n")
         #expect(sample.disk == "512 MiB / 1 GiB")
-        #expect(sample.users == "root×2、alice×1")
-        #expect(sample.uptime == "1 天 1 小时 1 分钟")
+        #expect(sample.users == "root(×2)、alice(×1)")
+        #expect(sample.uptime == "1 天 1 小时")
         #expect(ServerSummary("users\ndisk 0 0").users == "无登录记录")
         #expect(ServerSummary("disk 0 0").disk == "—")
         #expect(ServerSummary().users == "—")
+        #expect(ServerSummary("uptime 1800").uptime == "0.5 小时")
+        #expect(ServerSummary("uptime 610000").uptime == "7 天")
+        let process = Process(), pipe = Pipe()
+        process.executableURL = URL(fileURLWithPath: "/bin/sh")
+        process.arguments = ["-c", """
+            df() { cat <<'ROWS'
+            Filesystem Type 1024-blocks Used Available Capacity Mounted on
+            /dev/a ext4 10 2 8 20% /boot
+            /dev/b ext4 90 9 81 10% /home
+            /dev/c ext4 300 90 210 30% /data one
+            /dev/d ext4 60 30 30 50% /
+            /dev/d ext4 60 30 30 50% /duplicate
+            mem tmpfs 500 5 495 1% /run
+            ROWS
+            }
+            who() { printf 'alice pts/1\\nbob pts/2\\nalice pts/3\\n'; }
+            """ + "\n" + DetailFields([.disk, .users]).command]
+        process.standardOutput = pipe; try process.run()
+        let parsed = ServerSummary(String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self))
+        process.waitUntilExit()
+        #expect(parsed.disk == "131 KiB / 460 KiB" && parsed.diskBar == "/ 50% · /data one 30% · /home 10%")
+        #expect(parsed.diskTable.contains("/boot") && !parsed.diskTable.contains("/duplicate"))
+        #expect(parsed.users == "alice(×2)、bob(×1)")
         #expect(humanKiB(1572864) == "1.5 GiB")
     }
 
@@ -272,7 +296,7 @@ import Testing
         b.identity = "/tmp/key with spaces"; b.jump = "ops@bastion:2223"; b.portablePassword = true
         let remote = try Remote(#require(Endpoint(b.address)))
         defer { remote.dispose() }
-        let argv = remote.login(keepalive: false, track: false, bookmark: b)
+        let argv = remote.login(keepalive: false, bookmark: b)
         #expect(argv.contains("/tmp/key with spaces") && argv.contains("ops@bastion:2223"))
         #expect(argv.suffix(4) == ["-p","2222","--","me@dev"])
         #expect(argv.contains("KbdInteractiveAuthentication=no"))
@@ -297,14 +321,13 @@ import Testing
         #expect(screen.view.terminalInputStateSnapshot()?.isAlternateBuffer == false)
         #expect(screen.view.terminalInputStateSnapshot()?.bracketedPasteMode == false)
         #expect(screen.find("red"))
-        #expect(screen.find("Press R to reconnect"))
+        #expect(screen.find("按 R 重新连接"))
     }
     @Test @MainActor func testShellEventsAndClipboardPolicy() {
         let screen = Screen()
         defer { screen.close() }
-        var paths = [String](), pids = [Int]()
+        var paths = [String]()
         screen.directory = { paths.append($0) }
-        screen.shellReady = { pids.append($0) }
         let clipboard = NSPasteboard.general.changeCount
         let messages = ["7;file://host/tmp/a%20b", #"633;P;Cwd=/tmp/中\x3b文"#,
                         "7;file://host/bad%00path", "777;electerm-shell;42",
@@ -314,7 +337,6 @@ import Testing
             for byte in "\u{1b}]\(message)\u{1b}\\".utf8 { screen.receive(Data([byte])) }
         }
         #expect(paths == ["/tmp/a b", "/tmp/中;文"])
-        #expect(pids == [42])
         #expect(clipboard == NSPasteboard.general.changeCount)
     }
     @Test @MainActor func testDisconnectedInputAndRelease() async throws {

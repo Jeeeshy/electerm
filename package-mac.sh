@@ -14,7 +14,7 @@ cleanup() {
 }
 trap 'result=$?; cleanup; exit "$result"' EXIT
 mkdir "$stage/image"
-app="$stage/image/Electerm Terminal.app"
+app="$stage/image/electerm.app"
 ditto "$source_app" "$app"
 ln -s /Applications "$stage/image/Applications"
 
@@ -53,18 +53,18 @@ case "$mode" in
     ditto -c -k --keepParent "$app" "$stage/notary.zip"
     notarize "$stage/notary.zip" "$app"
     spctl --assess --type execute "$app"
-    name=Electerm-Terminal-mac-arm64.dmg
+    name=electerm-mac-arm64.dmg
     ;;
   test)
     codesign --verify --strict "$app"
-    name=Electerm-Terminal-mac-arm64-TEST.dmg
+    name=electerm-mac-arm64-TEST.dmg
     ;;
   *) echo "Expected test or release" >&2; exit 2 ;;
 esac
 "$app/Contents/MacOS/ElectermMac" --verify-terminal
 # The installation volume must be readable by users other than the build account.
 chmod 755 "$stage/image"
-hdiutil create -quiet -fs HFS+ -volname "Electerm Terminal" -srcfolder "$stage/image" -format UDZO "$stage/$name"
+hdiutil create -quiet -fs HFS+ -volname "electerm" -srcfolder "$stage/image" -format UDZO "$stage/$name"
 if [ "$mode" = release ]; then
   codesign --keychain "$keychain" --sign "$identity" --timestamp "$stage/$name"
   notarize "$stage/$name" "$stage/$name"

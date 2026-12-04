@@ -3,16 +3,48 @@ import UniformTypeIdentifiers
 
 enum TerminalInput { case bytes(Data), paste(String) }
 
+@MainActor final class OutputBadge: ObservableObject {
+    @Published var unread = false
+}
+
 @MainActor final class Session: ObservableObject, Identifiable {
     let id = UUID(), screen = Screen()
     let number: Int, address: String
     let bookmark: Bookmark?
     private var passwordChannel: PasswordChannel?
     let endpoint: Endpoint?
-    var title: String { bookmark?.name ?? (endpoint == nil ? "Local" : address) }
+    let outputBadge = OutputBadge()
+    private var paneVisible = true, visibilityEpoch: UInt = 0
+    func setPaneVisible(_ visible: Bool) {
+        guard visible != paneVisible else { return }
+        paneVisible = visible; visibilityEpoch &+= 1
+        if visible {
+            terminal?.onNextOutput(nil)
+            if outputBadge.unread { outputBadge.unread = false }
+        } else { terminal?.onNextOutput(outputNotice()) }
+    }
+    private func outputNotice() -> PseudoTerminal.OutputNotice? {
+        guard !paneVisible, !outputBadge.unread else { return nil }
+        let epoch = visibilityEpoch, token = generation
+        return { [weak self] in
+            guard let self, self.visibilityEpoch == epoch, self.generation == token else { return }
+            self.outputBadge.unread = true
+        }
+    }
+    static func localShell() -> String {
+        let path = ProcessInfo.processInfo.environment["SHELL"] ?? "/bin/zsh"
+        return path.hasPrefix("/") ? path : "/bin/zsh"
+    }
+    static func localTitle(_ shell: String) -> String { "local(" + (shell as NSString).lastPathComponent + ")" }
+    let title: String
+    private let shellPath: String?
     private var filesVisible = false
     @Published private(set) var live = false
     @Published private(set) var follow = Preferences.shared.object(forKey: "defaultFollow") as? Bool ?? true
+    @Published var keepalive = Preferences.shared.object(forKey: "keepalive") as? Bool ?? true
+    private(set) var loginKeepalive = false
+    var keepalivePending: Bool { live && keepalive != loginKeepalive }
+    let keepaliveSeconds = Preferences.shared.object(forKey: "keepaliveSeconds") as? Int ?? 30
     @Published var wrap = Preferences.shared.object(forKey: "defaultWrap") as? Bool ?? true
     @Published var path = "."
     @Published private(set) var entries = FileListing()
@@ -21,10 +53,13 @@ enum TerminalInput { case bytes(Data), paste(String) }
     @Published var monitor = false { didSet { if monitor != oldValue { resetSample() } } }
     @Published var memory = "—"
     var didConnect: (() -> Void)?
+    weak var opener: Session?
     var localDidExit: (() -> Void)?
     var revealSFTP: (() -> Void)?
     private var revealAfterLogin = false
     private var loginStarted: TimeInterval?
+    private var shell: MuxShell?
+    private var loggedOut = false
     private var masterWatch: DispatchSourceFileSystemObject?
     var activatePane: (() -> Void)?
     var broadcast: ((TerminalInput) -> Void)?
@@ -43,9 +78,10 @@ enum TerminalInput { case bytes(Data), paste(String) }
     private var listing = UUID(), cwd: String?, shellPID: Int?, pending: DispatchWorkItem?
     @Published private(set) var authenticated = false
     private var active = true, probePending = false, probing = false
-    private var watchCommandOutput = false
+    private var outputChecks = 0
     private var lastOutput = TimeInterval.zero
-    private var trackShellPID = false
+    private var shellReported = false, attemptedPID = false, mayProbe = false
+    @Published private(set) var probeUnavailable = false
     private var prevCPU: CPUTicks?, sampleEpoch = UUID(), sampling = false
     @Published private(set) var cpuLabel = "采样中"
     func resetSample() {
@@ -54,6 +90,9 @@ enum TerminalInput { case bytes(Data), paste(String) }
         if memory != "—" { memory = "—" }
     }
     init(_ number: Int, _ address: String = "", endpoint: Endpoint? = nil, bookmark: Bookmark? = nil) {
+        let shellPath = endpoint == nil ? Self.localShell() : nil
+        self.shellPath = shellPath
+        self.title = bookmark?.name ?? shellPath.map(Self.localTitle) ?? address
         self.bookmark = bookmark
         self.number = number; self.address = address; self.endpoint = endpoint
         monitor = endpoint != nil && Preferences.shared.bool(forKey: "defaultMonitor")
@@ -61,26 +100,22 @@ enum TerminalInput { case bytes(Data), paste(String) }
         screen.directory = { [weak self] dir in
             guard let self, self.endpoint != nil else { return }
             let changed = self.cwd != dir
-            self.cwd = dir
-            self.probePending = false; self.watchCommandOutput = false
+            self.cwd = dir; self.shellReported = true
+            if self.probeUnavailable { self.probeUnavailable = false }
+            self.probePending = false; self.outputChecks = 0
             self.listing = UUID()
             self.pending?.cancel(); self.pending = nil
             if changed && self.follow && self.active && self.filesVisible && (self.requestedDirectory ?? self.path) != dir {
                 self.refresh(dir, following: true)
             }
         }
-        screen.shellReady = { [weak self] pid in
-            if let self, self.trackShellPID, self.shellPID == nil {
-                self.shellPID = pid
-                if self.probePending { self.scheduleProbe(immediate: true) }
-            }
-        }
     }
     func start() {
         if live || terminal != nil || remote != nil { stop() }
         let token = generation
+        loggedOut = false
         if !message.isEmpty { message = "" }
-        cwd = nil; shellPID = nil
+        cwd = nil; shellPID = nil; shellReported = false; attemptedPID = false; mayProbe = false; probeUnavailable = false
         if path != "." { path = "." }
         if !entries.includingHidden(true).isEmpty { entries = FileListing() }
         do {
@@ -98,19 +133,32 @@ enum TerminalInput { case bytes(Data), paste(String) }
                 }
                 cmd = "/usr/bin/ssh"
                 let prefs = Preferences.shared
-                trackShellPID = prefs.bool(forKey: "shellTracking")
-                args = link.login(keepalive: prefs.object(forKey: "keepalive") as? Bool ?? true,
-                                  track: trackShellPID, interval: prefs.object(forKey: "keepaliveSeconds") as? Int ?? 30,
+                loginKeepalive = keepalive
+                args = link.login(keepalive: keepalive, interval: keepaliveSeconds,
                                   timeout: prefs.integer(forKey: "connectTimeout"), bookmark: bookmark)
             } else {
-                let shell = ProcessInfo.processInfo.environment["SHELL"] ?? "/bin/zsh"
-                cmd = shell.hasPrefix("/") ? shell : "/bin/zsh"; args = ["-l"]
+                cmd = shellPath ?? "/bin/zsh"; args = ["-l"]
+            }
+            let sender = screen.view.feedSender
+            var firstOutput = outputNotice()
+            if endpoint == nil, paneVisible {
+                firstOutput = { [weak self] in
+                    guard let self, self.generation == token, self.paneVisible else { return }
+                    self.screen.view.presentShellFrame()
+                }
             }
             terminal = try PseudoTerminal(path: cmd, arguments: args, directory: remote?.directory.path ?? NSHomeDirectory(), environment: passwordChannel?.environment ?? [:], cols: screen.cols, rows: screen.rows,
-                                          output: { [weak self] data in
+                                          firstOutput: firstOutput, parse: { sender.feed(byteArray: Array($0)[...]) },
+                                          output: endpoint == nil ? nil : { [weak self] _ in
                 guard let self, self.generation == token else { return }
-                self.screen.receive(data)
-                if self.watchCommandOutput && self.active && self.follow && self.filesVisible {
+                self.screen.deliverDirectory()
+                // SSH can publish its socket before the interactive session produces output.
+                // Initial discovery also waits for SFTP's first listing; neither gates terminal I/O.
+                if self.authenticated && !self.mayProbe {
+                    self.mayProbe = true
+                    if self.hasListing && !self.shellReported { self.probePending = true }
+                }
+                if self.outputChecks > 0 && self.active && self.follow && self.filesVisible {
                     self.lastOutput = ProcessInfo.processInfo.systemUptime
                     self.probePending = true
                 }
@@ -118,8 +166,12 @@ enum TerminalInput { case bytes(Data), paste(String) }
             }, ended: { [weak self] in
                 guard let self, self.generation == token else { return }
                 if let localDidExit = self.localDidExit { localDidExit(); return }
+                let logout = self.loggedOut
                 self.stop()
-                self.screen.ended("disconnected")
+                if logout, let host = self.endpoint?.host {
+                    self.screen.receive(Data("\r\n与 \(host) 的连接已关闭。".utf8))
+                }
+                self.screen.ended(logout ? "已注销" : "连接已断开")
             })
             passwordChannel?.pid = terminal?.pid ?? 0
             screen.view.replies.bind(terminal)
@@ -127,14 +179,32 @@ enum TerminalInput { case bytes(Data), paste(String) }
             live = true
             if remote != nil { waitForMaster(token) } else { didConnect?() }
         } catch {
-            stop(); message = error.localizedDescription; screen.ended("launch failed")
+            stop(); message = error.localizedDescription; screen.ended("启动失败")
         }
     }
     private func waitForMaster(_ token: UUID) {
         guard token == generation, let remote else { return }
         let ready = { [weak self] in
             guard let self, self.generation == token, !self.authenticated else { return }
-            self.connected(using: DirectoryChannel { try SFTP(remote, control: $0) })
+            guard let terminal = self.terminal, self.shell == nil else { return }
+            self.masterWatch?.cancel(); self.masterWatch = nil
+            do {
+                self.shell = try MuxShell(path: remote.clientSocket, terminal: terminal, opened: { [weak self] in
+                    guard let self, self.generation == token else { return }
+                    self.connected(using: DirectoryChannel { try SFTP(remote, control: $0) })
+                }, ended: { [weak self] logout, error in
+                    guard let self, self.generation == token else { return }
+                    self.loggedOut = logout
+                    if let error { self.screen.receive(Data(("\r\n" + error + "\r\n").utf8)) }
+                    self.abortFileTransfer()
+                    remote.closeChannels()
+                    // Let PTY EOF deliver all final bytes before the reconnect prompt.
+                    terminal.terminateMaster()
+                })
+            } catch {
+                self.screen.receive(Data(("\r\nSSH: " + error.localizedDescription + "\r\n").utf8))
+                terminal.terminateMaster()
+            }
         }
         masterWatch = remote.observeMaster(ready)
         if masterWatch == nil {
@@ -154,25 +224,30 @@ enum TerminalInput { case bytes(Data), paste(String) }
         if revealAfterLogin && active { revealSFTP?() }
         revealAfterLogin = false
     }
+    private func abortFileTransfer() {
+        if transferControl != nil, var t = transferStatus.snapshot {
+            t.phase = .failed((loggedOut ? "终端已注销，传输已中止" : "SSH 连接已断开") + t.partialWarning); transferStatus.snapshot = t
+        }
+        transferControl?.cancel(); transferControl = nil
+    }
     func stop() {
         masterWatch?.cancel(); masterWatch = nil
         if endpoint != nil && loginStarted != nil { message = authenticated ? "SSH 已断开" : "SSH 连接未完成，请查看终端输出" }
         loginStarted = nil; revealAfterLogin = false
         passwordChannel = nil
-        if transferControl != nil, var t = transferStatus.snapshot {
-            t.phase = .failed("SSH 连接已断开" + t.partialWarning); transferStatus.snapshot = t
-        }
-        transferControl?.cancel(); transferControl = nil
+        abortFileTransfer()
         connectionID = UUID(); listing = UUID(); readingDirectory = false; hasListing = false
         if !entries.includingHidden(true).isEmpty { entries = FileListing() }
         if requestedDirectory != nil { requestedDirectory = nil }
         if live { live = false }
-        authenticated = false; trackShellPID = false
-        pending?.cancel(); pending = nil; probePending = false; probing = false; watchCommandOutput = false; lastOutput = 0
+        authenticated = false
+        pending?.cancel(); pending = nil; probePending = false; probing = false; outputChecks = 0; lastOutput = 0
         resetSample(); sampling = false
         if working { working = false }
         screen.view.replies.bind(nil)
-        terminal?.stop(); terminal = nil; remote?.dispose(); remote = nil
+        shell = nil
+        if remote != nil { terminal?.terminateMaster() }
+        terminal?.stop(); terminal = nil; screen.discardDirectory(); remote?.dispose(); remote = nil
         browser = nil
     }
     func close() { stop(); screen.close() }
@@ -183,8 +258,9 @@ enum TerminalInput { case bytes(Data), paste(String) }
         guard live else { return }
         terminal?.write(data)
         if enabled { broadcast?(.bytes(data)) }
-        if shellPID != nil && follow && filesVisible && (data.contains(13) || data.contains(10)) {
-            watchCommandOutput = true; probePending = true; scheduleProbe()
+        if authenticated && active && !shellReported && !probeUnavailable && follow && filesVisible && (data.contains(13) || data.contains(10)) {
+            mayProbe = true
+            outputChecks = 2; probePending = true; scheduleProbe()
         }
     }
     func paste(_ text: String, broadcast enabled: Bool) {
@@ -197,14 +273,20 @@ enum TerminalInput { case bytes(Data), paste(String) }
         send(Data((bracketed ? "\u{1b}[200~\(body)\u{1b}[201~" : body).utf8), broadcast: false)
         if enabled { broadcast?(.paste(body)) }
     }
-    func select(_ value: Bool) { guard active != value else { return }; active = value; resetSample(); if value { resumePane() } }
+    func select(_ value: Bool) {
+        guard active != value else { return }
+        active = value; resetSample()
+        if value { resumePane() }
+        else { pending?.cancel(); pending = nil; probePending = false; outputChecks = 0; listing = UUID() }
+    }
     func setFollow(_ enabled: Bool) {
         guard endpoint != nil else { return }
         follow = enabled
         if enabled {
+            if authenticated { mayProbe = true; if probeUnavailable { attemptedPID = false; probeUnavailable = false } }
             resumePane()
         } else {
-            pending?.cancel(); pending = nil; probePending = false; watchCommandOutput = false
+            pending?.cancel(); pending = nil; probePending = false; outputChecks = 0
             listing = UUID()
             if followingRequest && requestedDirectory != nil { requestedDirectory = nil }
         }
@@ -217,38 +299,48 @@ enum TerminalInput { case bytes(Data), paste(String) }
         if filesVisible { resumePane() }
         else {
             // Stop tracking the shell; allow the one outstanding listing to fill the cache.
-            pending?.cancel(); pending = nil; probePending = false; watchCommandOutput = false; listing = UUID()
+            pending?.cancel(); pending = nil; probePending = false; outputChecks = 0; listing = UUID()
         }
     }
     func resumePane() {
         guard authenticated, active, filesVisible else { return }
-        if follow, let cwd, cwd != path { refresh(cwd, following: true) }
+        if follow, let cwd, cwd != (requestedDirectory ?? path) { refresh(cwd, following: true) }
         else if !hasListing && requestedDirectory == nil { refresh(path) }
-        if follow { probePending = true; scheduleProbe(immediate: true) }
+        if follow && !shellReported && !probeUnavailable { probePending = true; scheduleProbe(immediate: true) }
     }
     private func scheduleProbe(immediate: Bool = false) {
-        guard active, follow, authenticated, filesVisible, let pid = shellPID,
-              let browser, !probing, pending == nil else { return }
+        guard active, follow, authenticated, filesVisible, hasListing, mayProbe, !shellReported, !probeUnavailable,
+              let remote, let browser, !probing, pending == nil else { return }
         let token = generation, previousList = listing
         let work = DispatchWorkItem { [weak self] in
             guard let self, self.generation == token else { return }
             self.pending = nil
             guard self.active, self.follow, self.filesVisible else { return }
-            if !immediate, self.watchCommandOutput, ProcessInfo.processInfo.systemUptime - self.lastOutput < 0.15 {
+            if !immediate, self.outputChecks > 0, ProcessInfo.processInfo.systemUptime - self.lastOutput < 0.15 {
                 self.scheduleProbe()
                 return
             }
             self.probePending = false; self.probing = true
+            self.outputChecks = max(0, self.outputChecks - 1)
+            let knownPID = self.shellPID, discover = !self.attemptedPID
+            self.attemptedPID = true
             DispatchQueue.global(qos: .utility).async { [weak self] in
-                let next = try? browser.withClient { try $0.resolve("/proc/\(pid)/cwd") }
+                let pid = knownPID ?? (discover ? remote.terminalPID() : nil)
+                let next = pid.flatMap { pid in try? browser.withClient { try $0.resolve("/proc/\(pid)/cwd") } }
                 DispatchQueue.main.async {
                     guard let self, self.generation == token else { return }
                     self.probing = false
+                    guard !self.shellReported else { return }
+                    self.shellPID = pid
+                    if next == nil {
+                        self.probeUnavailable = true; self.probePending = false
+                        return
+                    }
                     if let next, previousList == self.listing {
                         let changed = next != self.cwd
-                        if changed { self.watchCommandOutput = false }
+                        if changed { self.outputChecks = 0 }
                         self.cwd = next
-                        if (immediate || changed) && self.active && self.follow && self.filesVisible && self.path != next { self.refresh(next, following: true) }
+                        if (immediate || changed) && self.active && self.follow && self.filesVisible && (self.requestedDirectory ?? self.path) != next { self.refresh(next, following: true) }
                     }
                     if self.probePending { self.scheduleProbe() }
                 }
@@ -286,9 +378,11 @@ enum TerminalInput { case bytes(Data), paste(String) }
                 self.requestedDirectory = nil
                 switch result {
                 case let .success((dir, files)):
+                    let initial = !self.hasListing
                     self.hasListing = true
                     if self.path != dir { self.path = dir }
                     self.entries = files
+                    if initial && self.probePending { self.scheduleProbe() }
                     if !self.message.isEmpty { self.message = "" }
                 case let .failure(err): self.message = err.localizedDescription
                 }
@@ -440,5 +534,9 @@ enum TerminalInput { case bytes(Data), paste(String) }
         guard token == generation else { throw CancellationError() }
         return sections
     }
-    deinit { masterWatch?.cancel(); terminal?.stop(); remote?.dispose() }
+    deinit {
+        masterWatch?.cancel()
+        if remote != nil { terminal?.terminateMaster() }
+        terminal?.stop(); remote?.dispose()
+    }
 }

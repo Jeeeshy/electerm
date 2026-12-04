@@ -25,6 +25,14 @@ final class NativeTerminal: SwiftTerm.TerminalView {
         }
         typing = true
         defer { typing = false }
+        // macOS reports Fn+Left/Right as the same function characters as Home/End.
+        if event.modifierFlags.intersection([.command, .option, .control, .shift]).isEmpty,
+           let key = event.charactersIgnoringModifiers?.utf16.first,
+           key == UInt16(NSHomeFunctionKey) || key == UInt16(NSEndFunctionKey),
+           let mode = terminalInputStateSnapshot(), !mode.isAlternateBuffer, !mode.applicationCursor,
+           mode.keyboardEnhancementFlags.isEmpty {
+            send([key == UInt16(NSHomeFunctionKey) ? 1 : 5]); return
+        }
         super.keyDown(with: event)
     }
 
@@ -49,6 +57,25 @@ final class ReplyRoute: @unchecked Sendable {
 }
 
 final class TerminalHost: NSView {
+    private weak var requested: NativeTerminal?
+    // Switch the responder in the existing pane during the click itself. SwiftUI's
+    // next layout pass then sees an already attached view.
+    func mount(_ view: NativeTerminal) {
+        requested = view
+        guard window != nil, view.superview !== self else { return }
+        subviews.first?.removeFromSuperview()
+        view.removeFromSuperview()
+        if bounds.width > 20, bounds.height > 20 { view.frame = bounds }
+        addSubview(view)
+        view.needsDisplay = true
+        needsLayout = true
+        if view.session?.isSelected == true { window?.makeFirstResponder(view) }
+    }
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if let requested, window != nil { mount(requested) }
+        if let view = subviews.first as? NativeTerminal, view.session?.isSelected == true { window?.makeFirstResponder(view) }
+    }
     override func layout() {
         super.layout()
         guard bounds.width > 20, bounds.height > 20, let view = subviews.first, view.frame != bounds else { return }
@@ -61,14 +88,6 @@ struct TerminalView: NSViewRepresentable {
 
     func makeNSView(context: Context) -> TerminalHost { TerminalHost() }
     func updateNSView(_ host: TerminalHost, context: Context) {
-        let view = session.screen.view
-        guard view.superview !== host else { return }
-        view.removeFromSuperview()
-        host.addSubview(view)
-        host.needsLayout = true
-        DispatchQueue.main.async { [weak view, weak host, weak session] in
-            guard let host, let view, view.superview === host, session?.isSelected == true else { return }
-            view.window?.makeFirstResponder(view)
-        }
+        host.mount(session.screen.view)
     }
 }

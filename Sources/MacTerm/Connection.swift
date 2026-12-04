@@ -46,7 +46,7 @@ private final class RemoteChannels {
     private var children = [ObjectIdentifier: Process]()
 
     func run(_ child: Process) throws {
-        guard lock.withLock({ !closed }) else { throw TerminalError("SSH session closed") }
+        guard lock.withLock({ !closed }) else { throw TerminalError("SSH 会话已关闭") }
         try child.run()
         let registered = lock.withLock {
             guard !closed else { return false }
@@ -55,7 +55,7 @@ private final class RemoteChannels {
         }
         if !registered {
             if child.isRunning { child.terminate() }
-            throw TerminalError("SSH session closed")
+            throw TerminalError("SSH 会话已关闭")
         }
     }
     func finished(_ child: Process) {
@@ -77,6 +77,14 @@ struct Remote {
     let directory: URL
     private let channels = RemoteChannels()
     var socket: String { directory.appendingPathComponent("s").path }
+    // Production uses a short relative socket path, including on accounts with long home paths.
+    var clientSocket: String {
+        let base = directory.deletingLastPathComponent()
+        if base.lastPathComponent == "Temp" && base.deletingLastPathComponent().path == FileManager.default.currentDirectoryPath {
+            return "Temp/" + directory.lastPathComponent + "/s"
+        }
+        return socket
+    }
     init(_ endpoint: Endpoint) throws {
         self.endpoint = endpoint
         directory = AppData.temporary.appendingPathComponent("et-" + UUID().uuidString)
@@ -95,19 +103,42 @@ struct Remote {
         watch.resume()
         return watch
     }
-    func login(keepalive: Bool, track: Bool, interval: Int = 30, timeout: Int = 0, bookmark: Bookmark? = nil) -> [String] {
+    func login(keepalive: Bool, interval: Int = 30, timeout: Int = 0, bookmark: Bookmark? = nil) -> [String] {
         let connectOptions = timeout > 0 ? ["-o", "ConnectTimeout=\(min(timeout, 300))"] : []
         var profile: [String] = []
         if let path = bookmark?.identity, !path.isEmpty { profile += ["-i", path, "-o", "IdentitiesOnly=yes"] }
         if let jump = bookmark?.jump, Endpoint(jump) != nil { profile += ["-J", jump] }
         // Keyboard-interactive prompts can be written by the server. Never auto-answer them.
         if bookmark?.portablePassword == true { profile += ["-o", "KbdInteractiveAuthentication=no"] }
-        let args = profile + connectOptions + ["-o", "UserKnownHostsFile=../../known_hosts ~/.ssh/known_hosts ~/.ssh/known_hosts2", "-M", "-S", "./s", "-o", "ControlPersist=no", "-o",
+        return profile + connectOptions + ["-o", "UserKnownHostsFile=../../known_hosts ~/.ssh/known_hosts ~/.ssh/known_hosts2", "-M", "-S", "./s", "-o", "ControlPersist=no", "-o", "ForkAfterAuthentication=no", "-o",
                     "ServerAliveInterval=\(keepalive ? min(300, max(5, interval)) : 0)", "-o", "ServerAliveCountMax=3",
-                    "-tt"] + endpoint.arguments + ["--", endpoint.target]
-        // A fixed command reports the login shell PID before exec. No keystrokes are
-        // injected into prompts and no startup files are installed on the server.
-        return track ? args + [#"exec /bin/sh -c 'printf "\033]777;electerm-shell;%s\007" "$$"; exec "${SHELL:-/bin/sh}" -l'"#] : args
+                    "-N"] + endpoint.arguments + ["--", endpoint.target]
+    }
+
+    // The exec channel and this tab's PTY are siblings under its private OpenSSH
+    // connection process. Never search other connections by username or newest PID.
+    static let findShell = #"""
+    set -f
+    base=/proc/$PPID
+    IFS= read -r server < "$base/comm" || exit 1
+    case "$server" in sshd|sshd-session) ;; *) exit 1;; esac
+    kids=; IFS= read -r kids < "$base/task/$PPID/children" || :
+    found=
+    for p in $kids; do
+      IFS= read -r stat < "/proc/$p/stat" || continue
+      set -- ${stat##*) }
+      [ "$2" = "$PPID" ] && [ "$4" = "$p" ] && [ "$5" != 0 ] || continue
+      [ -z "$found" ] || exit 1
+      found=$p
+    done
+    [ -n "$found" ] && printf '%s\n' "$found"
+    """#
+    func terminalPID() -> Int? {
+        // Use POSIX field splitting even if the account's interactive shell is zsh.
+        let script = Self.findShell.replacingOccurrences(of: "'", with: "'\\''")
+        guard let value = try? output("exec /bin/sh -c '" + script + "'", limit: 128),
+              let pid = Int32(value.trimmingCharacters(in: .whitespacesAndNewlines)), pid > 1 else { return nil }
+        return Int(pid)
     }
     var channel: [String] {
         ["-T", "-S", "./s", "-o", "ControlMaster=no", "-o", "BatchMode=yes",
@@ -115,5 +146,6 @@ struct Remote {
     }
     func run(_ child: Process) throws { child.currentDirectoryURL = directory; try channels.run(child) }
     func finished(_ child: Process) { channels.finished(child) }
-    func dispose() { channels.close(); try? FileManager.default.removeItem(at: directory) }
+    func closeChannels() { channels.close() }
+    func dispose() { closeChannels(); try? FileManager.default.removeItem(at: directory) }
 }

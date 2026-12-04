@@ -5,7 +5,6 @@ struct SettingsForm: View {
     @AppSetting("interfaceTheme") private var theme = InterfaceTheme.system
     @AppSetting("fontSize") private var fontSize = 13.0
     @AppSetting("keepalive") private var keepalive = true
-    @AppSetting("shellTracking") private var shellTracking = false
     @AppSetting("scrollback") private var scrollback = 3000
     @AppSetting("defaultWrap") private var defaultWrap = true
     @AppSetting("defaultFollow") private var defaultFollow = true
@@ -41,16 +40,15 @@ struct SettingsForm: View {
                 }
             }
             Section("SSH 与文件") {
-                Toggle("SSH 保活（新连接）", isOn: $keepalive)
-                Stepper("保活间隔：\(keepaliveSeconds) 秒（新连接）", value: $keepaliveSeconds, in: 5...300, step: 5).disabled(!keepalive)
+                Toggle("新 SSH 标签默认开启保活", isOn: $keepalive)
+                Stepper("保活间隔：\(keepaliveSeconds) 秒（新标签）", value: $keepaliveSeconds, in: 5...300, step: 5).disabled(!keepalive)
                 Picker("连接超时（新连接）", selection: $connectTimeout) {
                     Text("遵循 OpenSSH 配置").tag(0)
                     ForEach([5, 10, 30, 60], id: \.self) { Text("\($0) 秒").tag($0) }
                 }
                 Toggle("文件大小列", isOn: $sizes)
                 Toggle("修改日期列", isOn: $dates)
-                Toggle("探测远程 shell 目录（新连接）", isOn: $shellTracking)
-                Toggle("SFTP 跟随终端", isOn: $defaultFollow)
+                Toggle("新 SSH 标签默认跟随终端目录", isOn: $defaultFollow)
                 Toggle("显示隐藏文件", isOn: $showHiddenFiles)
             }
             Section("远程监控") {

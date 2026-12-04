@@ -4,6 +4,7 @@ import UniformTypeIdentifiers
 struct FilePane: View {
     @ObservedObject private var preferences = Preferences.shared
     @ObservedObject var session: Session
+    var requestKeepaliveChange: () -> Void
     @ViewState private var draft = ""
     @AppSetting("showHiddenFiles") private var hidden = false
     @AppSetting("fileSizeColumn") private var sizes = false
@@ -19,32 +20,34 @@ struct FilePane: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
-            HStack {
-                Text("远程：\(session.endpoint?.target ?? "")").lineLimit(1)
-                Spacer()
-                if session.loadingDirectory { ProgressView().controlSize(.small).accessibilityLabel("读取目录") }
+            HStack(spacing: 3) {
+                Text(verbatim: session.endpoint?.target ?? "").font(.caption.weight(.semibold))
+                    .lineLimit(1).truncationMode(.middle).help(session.endpoint?.target ?? "")
+                Spacer(minLength: 0)
+                fileTool("link", "SFTP 跟随终端目录", active: session.follow,
+                         hint: session.probeUnavailable && session.follow ? "服务器未报告目录，也无法识别当前 shell" : nil) {
+                    session.setFollow(!session.follow)
+                }
+                fileTool(session.keepalivePending ? "clock" : "waveform.path.ecg", "SSH 保活",
+                         active: session.live ? session.loginKeepalive : session.keepalive,
+                         hint: session.keepalivePending ? "待重连应用；点击撤销更改" : nil) {
+                    if session.keepalivePending { session.keepalive.toggle(); session.message = "已撤销此标签的保活更改" }
+                    else if session.live { requestKeepaliveChange() } else { session.keepalive.toggle() }
+                }
             }.frame(height: 28)
-            HStack(spacing: 2) {
-                icon(hidden ? "eye.slash" : "eye", "隐藏文件") { hidden.toggle() }
-                icon("arrow.up", "上一级") { session.refresh(session.child("..")) }
-                icon("house", "主目录") { session.refresh(".") }
-                TextField("路径", text: $draft).textFieldStyle(.plain).onSubmit { session.refresh(draft) }
-                icon("arrow.clockwise", "刷新") { session.refresh(session.path) }
-            }.padding(3).background(.quaternary)
             HStack(spacing: 4) {
-                Text("名称")
-                Spacer(minLength: 2)
-                Menu {
-                    Button("新建文件…") { ask(.file) }
-                    Button("新建文件夹…") { ask(.folder) }
-                } label: { Image(systemName: "plus").frame(width: 18, height: 20) }
-                    .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
-                    .accessibilityLabel("新建").help("新建文件或文件夹").disabled(!ready)
-                icon("tray.and.arrow.up", "上传文件") { upload() }.disabled(!ready)
-                icon("tray.and.arrow.down", "下载选中的文件或文件夹") {
-                    if let selected { download(selected, parent: session.path, connection: session.connectionID) }
-                }.disabled(!ready || selected == nil)
-            }.frame(height: 23)
+                Image(systemName: "folder").foregroundStyle(.secondary)
+                TextField("远程路径", text: $draft).textFieldStyle(.plain)
+                    .onSubmit { session.refresh(draft) }.help("输入远程目录路径，按回车打开")
+                if session.loadingDirectory { ProgressView().controlSize(.mini).accessibilityLabel("读取目录") }
+            }.padding(.horizontal, 6).frame(height: 24)
+                .background(.background, in: RoundedRectangle(cornerRadius: 5))
+                .overlay { RoundedRectangle(cornerRadius: 5).strokeBorder(.separator.opacity(0.65)) }
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 3) { navigation; Spacer(minLength: 3); fileActions }
+                VStack(alignment: .leading, spacing: 2) { navigation; fileActions }
+            }.padding(.vertical, 2)
+            Divider()
             TransferCard(status: session.transferStatus, cancel: session.cancelTransfer)
             FileRows(session: session, parent: session.path, connection: session.connectionID,
                      files: session.entries.includingHidden(hidden), hidden: hidden, sizes: sizes, dates: dates, ready: ready,
@@ -82,6 +85,39 @@ struct FilePane: View {
             session.transfer(url.lastPathComponent, url, upload: true, parent: session.path, connection: session.connectionID)
             return true
         }
+    }
+    private var navigation: some View {
+        HStack(spacing: 1) {
+            fileTool("arrow.up", "上一级目录") { session.refresh(session.child("..")) }
+            fileTool("house", "远程主目录") { session.refresh(".") }
+            fileTool("arrow.clockwise", "刷新当前目录") { session.refresh(session.path) }
+            fileTool(hidden ? "eye" : "eye.slash", "显示隐藏文件", active: hidden) { hidden.toggle() }
+        }.fixedSize()
+    }
+    private var fileActions: some View {
+        HStack(spacing: 1) {
+            Menu {
+                Button("新建文件…") { ask(.file) }
+                Button("新建文件夹…") { ask(.folder) }
+            } label: { Image(systemName: "plus").frame(width: 21, height: 21) }
+                .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                .disabled(!ready).accessibilityLabel("新建").sidebarHint("新建文件或文件夹")
+            fileTool("tray.and.arrow.up", "上传文件", enabled: ready) { upload() }
+            fileTool("tray.and.arrow.down", "下载选中的文件或文件夹", hint: selected == nil ? "请先选择项目" : nil, enabled: ready && selected != nil) {
+                if let selected { download(selected, parent: session.path, connection: session.connectionID) }
+            }
+        }.fixedSize()
+    }
+    private func fileTool(_ image: String, _ title: String, active: Bool? = nil, hint: String? = nil,
+                          enabled: Bool = true, action: @escaping () -> Void) -> some View {
+        let state = active.map { $0 ? "已开启" : "已关闭" }
+        return Button(action: action) {
+            Image(systemName: image).font(.system(size: 12, weight: .medium))
+                .frame(width: 21, height: 21)
+                .background(active == true ? Color.primary.opacity(0.13) : .clear, in: RoundedRectangle(cornerRadius: 5))
+                .contentShape(Rectangle())
+        }.buttonStyle(.plain).disabled(!enabled).accessibilityLabel(title).accessibilityValue(state ?? "")
+            .sidebarHint([title, state, hint].compactMap { $0 }.joined(separator: " · "))
     }
     private var ready: Bool { session.live && session.path.hasPrefix("/") && !session.working }
     private func ask(_ action: FileAction, _ file: RemoteFile? = nil, parent: String? = nil, connection: UUID? = nil) {
@@ -143,13 +179,13 @@ private struct FileRows: View, Equatable {
             LazyVStack(alignment: .leading, spacing: 0) {
                 row("..", "arrow.turn.up.left", nil)
                     .onTapGesture(count: 2) { session.refresh(session.child("..")) }
-                    .onTapGesture { select(nil) }
+                    .simultaneousGesture(TapGesture().onEnded { select(nil) })
                 ForEach(files) { file in
                     let entry = row(file.name, file.directory ? "folder" : file.link ? "link" : "doc", file)
                         .onTapGesture(count: 2) {
                             if file.directory { session.refresh((parent as NSString).appendingPathComponent(file.name)) }
                             else if ready { download(file, parent, connection) }
-                        }.onTapGesture { select(file) }
+                        }.simultaneousGesture(TapGesture().onEnded { select(file) })
                         .contextMenu {
                             Button(file.directory ? "下载文件夹…" : "下载…") { download(file, parent, connection) }.disabled(!ready)
                             Button("重命名…") { ask(.rename, file, parent, connection) }.disabled(!ready)
@@ -160,12 +196,12 @@ private struct FileRows: View, Equatable {
                         if file.directory { entry } else { entry.onDrag { session.fileProvider(file.name, parent: parent, connection: connection) } }
                     }
                 }
-            }
+            }.background(FileScrollStyle())
         }
     }
     private func row(_ name: String, _ image: String, _ file: RemoteFile?) -> some View {
         HStack(spacing: 4) {
-            Image(systemName: image).foregroundStyle(file?.directory == true ? Color.accentColor : .secondary)
+            Image(systemName: image).frame(width: 15).foregroundStyle(file?.directory == true ? Color.accentColor : .secondary)
             Text(verbatim: name).lineLimit(1).truncationMode(.middle)
             Spacer(minLength: 0)
             if sizes, let size = file?.size, file?.directory == false {
@@ -175,9 +211,25 @@ private struct FileRows: View, Equatable {
             if dates, let date = file?.modified {
                 Text(date.formatted(.dateTime.year().month().day())).foregroundStyle(.secondary).font(.caption2)
             }
-        }.frame(maxWidth: .infinity, alignment: .leading).frame(height: 22)
-            .background(selected == name ? Color.accentColor.opacity(0.20) : .clear).contentShape(Rectangle())
+        }.padding(.horizontal, 4).frame(maxWidth: .infinity, alignment: .leading).frame(height: 23)
+            .background(selected == name ? Color.accentColor.opacity(0.16) : .clear, in: RoundedRectangle(cornerRadius: 5)).contentShape(Rectangle())
     }
+}
+
+// Keep SwiftUI's lazy file list and native scrolling; only replace its scroller.
+private struct FileScrollStyle: NSViewRepresentable {
+    final class Anchor: NSView {
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            guard window != nil, let scroll = enclosingScrollView, !(scroll.verticalScroller is ThinScroller) else { return }
+            scroll.scrollerStyle = .legacy
+            scroll.verticalScroller = ThinScroller(frame: NSRect(x: 0, y: 0, width: 5, height: 100))
+            scroll.autohidesScrollers = true
+        }
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    }
+    func makeNSView(context: Context) -> Anchor { Anchor() }
+    func updateNSView(_ view: Anchor, context: Context) {}
 }
 
 struct StatusLine: View {
@@ -204,30 +256,38 @@ struct StatusLine: View {
     private var wanted: DetailFields { details ? .all : statusFields }
     private var needsCPU: Bool { showCPU || details }
     private var needsMemory: Bool { showMemory || details }
-    var body: some View {
-        HStack(spacing: 9) {
+    private var metrics: some View {
+        HStack(spacing: 7) {
             if session.endpoint != nil {
-                icon("gauge.with.dots.needle.50percent", "远程监控") {
-                    session.monitor.toggle()
-                }.foregroundStyle(session.monitor ? Color.cyan : .secondary)
+                icon("gauge.with.dots.needle.50percent", "远程监控") { session.monitor.toggle() }
+                    .foregroundStyle(session.monitor ? Color.accentColor : .secondary)
                 if session.monitor {
+                    if showCPU { Divider(); Text("CPU " + session.cpuLabel).help("整机 CPU，100% 减去空闲及等待 I/O 的时间占比") }
+                    if showMemory { Divider(); Text("内存 " + session.memory) }
+                    if showDisk { Divider(); Text("硬盘 " + summary.diskBar).help(summary.diskTable) }
+                    if showUsers { Divider(); Text("用户 " + summary.users) }
+                    if showUptime { Divider(); Text("运行 " + summary.uptime) }
                     Divider()
-                    if showCPU {
-                        Text("CPU \(session.cpuLabel)").monospacedDigit().help("整机 CPU，100% 减去 idle 和 iowait")
-                    }
-                    if showMemory { Divider(); Text("内存 \(session.memory)").monospacedDigit() }
-                    if showDisk { Text("硬盘 " + summary.disk).monospacedDigit() }
-                    if showUsers { Text("用户 " + summary.users).lineLimit(1).help(summary.users) }
-                    if showUptime { Text("运行 " + summary.uptime) }
                     icon("info.circle", "服务器详情") { details = true }
                         .popover(isPresented: $details) {
                             MonitorDetails(session: session, summary: summary, error: detailError, loading: loading) { revision += 1 }
                         }
                 }
             }
-            Text("UTF-8"); Divider()
-            Text(session.message).lineLimit(1).help(session.message)
-            Spacer()
+            if !session.message.isEmpty {
+                if session.endpoint != nil { Divider() }
+                Text(session.message).help(session.message)
+            }
+        }.fixedSize(horizontal: true, vertical: false).monospacedDigit()
+    }
+    var body: some View {
+        HStack(spacing: 7) {
+            ViewThatFits(in: .horizontal) {
+                metrics
+                StatusPages { metrics }
+            }.frame(maxWidth: .infinity, alignment: .leading)
+            if session.endpoint != nil || !session.message.isEmpty { Divider() }
+            Text("UTF-8").fixedSize()
         }.padding(.horizontal, 8).font(.system(size: 11)).task(id: "\(session.id)-\(session.authenticated)-\(session.monitor)-\(interval)-\(needsCPU)-\(needsMemory)") {
             guard session.authenticated, session.monitor, needsCPU || needsMemory else { return }
             session.resetSample()
@@ -253,6 +313,44 @@ struct StatusLine: View {
                 if statusFields.isEmpty { return }
                 do { try await Task.sleep(for: .seconds(60)) } catch { return }
             } while !Task.isCancelled
+        }
+    }
+}
+
+// Only instantiated on overflow. Geometry follows native scrolling as well as the buttons.
+private struct StatusPages<Content: View>: View {
+    @ViewBuilder var content: () -> Content
+    @ViewState private var edges = Edges()
+    @StateObject private var anchor = AnchorView()
+    @Namespace private var viewport
+    private struct Edges: Equatable { var left = false, right = false }
+    private final class AnchorView: NSView, ObservableObject {
+        func page(_ direction: CGFloat) {
+            guard let scroll = enclosingScrollView, let doc = scroll.documentView else { return }
+            let clip = scroll.contentView, width = clip.bounds.width
+            let x = min(max(0, doc.bounds.width - width), max(0, clip.bounds.minX + direction * width))
+            clip.scroll(to: CGPoint(x: x, y: clip.bounds.minY))
+            scroll.reflectScrolledClipView(clip)
+        }
+    }
+    private struct Anchor: NSViewRepresentable {
+        let view: AnchorView
+        func makeNSView(context: Context) -> AnchorView { view }
+        func updateNSView(_ view: AnchorView, context: Context) {}
+    }
+    var body: some View {
+        HStack(spacing: 3) {
+            icon("chevron.left", "向左滚动") { anchor.page(-1) }.disabled(!edges.left)
+            GeometryReader { bounds in
+                ScrollView(.horizontal) {
+                    content().background(Anchor(view: anchor))
+                        .onGeometryChange(for: Edges.self) {
+                            let rect = $0.frame(in: .named(viewport))
+                            return Edges(left: rect.minX < -1, right: rect.maxX > bounds.size.width + 1)
+                        } action: { edges = $0 }
+                }.scrollIndicators(.hidden).coordinateSpace(name: viewport)
+            }
+            icon("chevron.right", "向右滚动") { anchor.page(1) }.disabled(!edges.right)
         }
     }
 }

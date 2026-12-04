@@ -4,7 +4,15 @@ import SwiftUI
 typealias ViewState<Value> = SwiftUI.State<Value>
 
 private extension Color { init(hex: Int) { self.init(nsColor: NSColor(rgb: hex)) } }
-enum Panel: String, Identifiable { case bookmark, settings; var id: String { rawValue } }
+enum Panel: Identifiable {
+    case bookmark(Bookmark?), settings
+    var id: String {
+        switch self { case .bookmark(let b): b?.id.uuidString ?? "new"; case .settings: "settings" }
+    }
+    var title: String {
+        switch self { case .bookmark(let b): b == nil ? "连接 SSH" : "编辑书签"; case .settings: "设置" }
+    }
+}
 
 struct MainPage: View {
     @ObservedObject var work: Workspace
@@ -13,7 +21,6 @@ struct MainPage: View {
     @AppSetting("fontSize") private var fontSize = 13.0
     @AppSetting("scrollback") private var scrollback = 3000
     @AppSetting("defaultWrap") private var defaultWrap = true
-    @AppSetting("defaultFollow") private var defaultFollow = true
     @AppSetting("defaultMonitor") private var defaultMonitor = false
     @AppSetting("fontFamily") private var fontFamily = "自动"
     @AppSetting("cursorStyle") private var cursor = "blinkBlock"
@@ -22,13 +29,13 @@ struct MainPage: View {
     private var light: Bool { scheme == .light }
     var body: some View {
         GeometryReader { geometry in
-            if let session = work.current {
+            if let session = work.current ?? work.sessions.first {
                 SessionPage(work: work, source: session, windowWidth: geometry.size.width, scheme: scheme)
             } else {
                 SessionPage(work: work, source: work.library, windowWidth: geometry.size.width, scheme: scheme)
             }
         }
-        .background(WindowTitleTint(rgb: light ? 0xe3e7eb : 0x151515).frame(width: 0, height: 0))
+        .background(WindowTitleTint(work: work, rgb: light ? 0xe3e7eb : 0x151515).frame(width: 0, height: 0))
         .preferredColorScheme(scheme)
         .onChange(of: cursor) { work.sessions.forEach { $0.screen.setCursor(cursor) } }
         .onChange(of: fontFamily) { updateFonts() }
@@ -36,12 +43,33 @@ struct MainPage: View {
         .onChange(of: light, initial: true) { work.sessions.forEach { $0.screen.setTheme(light: light) } }
         .onChange(of: scrollback) { work.sessions.forEach { $0.screen.view.changeScrollback(scrollback) } }
         .onChange(of: defaultWrap) { for tab in work.sessions { tab.wrap = defaultWrap; tab.screen.setWrap(defaultWrap) } }
-        .onChange(of: defaultFollow) { for tab in work.sessions where tab.endpoint != nil { tab.setFollow(defaultFollow) } }
         .onChange(of: defaultMonitor) { for tab in work.sessions where tab.endpoint != nil { tab.monitor = defaultMonitor } }
     }
     private func updateFonts() {
         let font = Screen.font(fontSize, family: fontFamily)
         for tab in work.sessions where tab.screen.view.font != font { tab.screen.view.font = font }
+    }
+}
+
+extension View {
+    func connectionSheet(_ panel: Binding<Panel?>, work: Workspace) -> some View {
+        sheet(item: panel) { item in
+            VStack(alignment: .leading, spacing: 14) {
+                HStack {
+                    Text(item.title).font(.headline)
+                    Spacer(); icon("xmark", "关闭") { panel.wrappedValue = nil }.keyboardShortcut(.cancelAction)
+                }
+                if case let .bookmark(original) = item {
+                    BookmarkEditor(original: original) { saved, connect in
+                        work.library.save(saved)
+                        panel.wrappedValue = nil
+                        if connect { work.add(saved.address, bookmark: saved) }
+                    }
+                } else {
+                    SettingsForm()
+                }
+            }.padding(18).frame(width: 460).sidebarHintOverlay()
+        }
     }
 }
 
@@ -61,12 +89,11 @@ private struct SessionPage<Source: ObservableObject>: View {
         }
     }
     @AppSetting("sidebarWidth") private var sidebarWidth = 224.0
-    @AppSetting("keepalive") private var keepalive = true
+    @ViewState private var keepaliveChange: Session?
     @ViewState private var homeMessage = ""
     @ViewState private var quick = ""
     @ViewState private var quickPopover = false
     @FocusState private var quickFocused: Bool
-    @ViewState private var editing: Bookmark?
     @ViewState private var panel: Panel?
     @ViewState private var search = false
     @ViewState private var searchText = ""
@@ -74,48 +101,36 @@ private struct SessionPage<Source: ObservableObject>: View {
     @ViewState private var dragWidth: Double?
     private var chromeRGB: Int { light ? 0xe3e7eb : 0x151515 }
     private var chrome: Color { Color(hex: chromeRGB) }
-    private var bodyColor: Color { Color(hex: light ? 0xf6f7f8 : 0x222222) }
-    private var edge: Color { Color(hex: light ? 0xc6ccd0 : 0x484848) }
+    private var bodyColor: Color { Color(hex: light ? 0xf4f5f7 : 0x242527) }
+    private var edge: Color { Color(hex: light ? 0xd6d8dc : 0x37383a) }
 
     var body: some View {
         page(source as? Session)
+        .sidebarHintOverlay()
         .background(chrome.ignoresSafeArea(.container, edges: .top))
         .toolbarBackground(.hidden, for: .windowToolbar)
         .toolbarColorScheme(scheme, for: .windowToolbar)
         .font(.system(size: 12)).buttonStyle(.plain)
-        .sheet(item: $panel) { item in
-            VStack(alignment: .leading, spacing: 14) {
-                HStack {
-                    Text(item == .bookmark ? (editing == nil ? "连接 SSH" : "编辑书签") : "设置").font(.headline)
-                    Spacer(); icon("xmark", "关闭") { panel = nil }.keyboardShortcut(.cancelAction)
-                }
-                if item == .bookmark {
-                    BookmarkEditor(original: editing) { saved, connect in
-                        work.library.save(saved)
-                        panel = nil
-                        if connect { work.add(saved.address, bookmark: saved) }
-                    }
-                } else {
-                    SettingsForm()
-                }
-            }.padding(18).frame(width: 460)
+        .alert("更改当前标签的 SSH 保活？", isPresented: Binding(get: { keepaliveChange != nil },
+                set: { if !$0 { keepaliveChange = nil } }), presenting: keepaliveChange) { tab in
+            Button("重新连接并应用") {
+                guard work.sessions.contains(where: { $0 === tab }) else { return }
+                tab.keepalive.toggle(); tab.start()
+            }
+            Button("下次重连时应用") { tab.keepalive.toggle(); tab.message = "保活更改将在此标签下次重连时生效" }
+            Button("取消", role: .cancel) {}
+        } message: { _ in
+            Text("OpenSSH 在连接时读取保活参数。立即重连会中断此标签的终端和文件传输。")
         }
+        .connectionSheet($panel, work: work)
     }
     private func page(_ s: Session?) -> some View {
         let width = work.sidebar == .hidden ? 28.0 : max(150, min(dragWidth ?? sidebarWidth, windowWidth - 250))
         return VStack(spacing: 0) {
             ScrollView(.horizontal) {
                 HStack(spacing: 5) {
-                    tool("network", "连接 SSH") { editing = nil; panel = .bookmark }
+                    tool("network", "连接 SSH") { panel = .bookmark(nil) }
                     tool("terminal", "新建本地") { work.add() }
-                    if let s, s.endpoint != nil {
-                        let follow = s.follow
-                        tool("link", "SFTP 跟随终端目录", active: follow) { s.setFollow(!follow) }
-                        tool("waveform.path.ecg", "保活", active: keepalive) {
-                            keepalive.toggle()
-                            s.message = keepalive ? "SSH 保活将在下次连接时开启" : "SSH 保活将在下次连接时关闭"
-                        }
-                    }
                     tool("antenna.radiowaves.left.and.right", "广播输入", active: work.sendToAll) {
                         work.sendToAll.toggle()
                     }.disabled(s == nil)
@@ -138,7 +153,7 @@ private struct SessionPage<Source: ObservableObject>: View {
                     tool("slider.horizontal.3", "设置") { panel = .settings }
                     Menu { themePicker.pickerStyle(.inline).labelsHidden() } label: {
                         toolLabel("circle.lefthalf.filled", "界面主题")
-                    }.menuStyle(.borderlessButton).fixedSize().help("界面主题：" + theme.title)
+                    }.menuStyle(.borderlessButton).fixedSize().sidebarHint("界面主题：" + theme.title)
                 }.padding(.horizontal, 10).frame(minWidth: windowWidth, alignment: .leading).frame(height: 36)
             }.scrollIndicators(.hidden).frame(height: 36).background(chrome)
             edge.frame(height: 1)
@@ -149,9 +164,9 @@ private struct SessionPage<Source: ObservableObject>: View {
                             Button { quickPopover.toggle() } label: {
                                 Image(systemName: "bolt.horizontal.circle")
                                     .frame(width: 28, height: 28).contentShape(Rectangle())
-                            }.help("快速连接").accessibilityLabel("快速连接")
+                            }.sidebarHint("快速连接").accessibilityLabel("快速连接")
                                 .popover(isPresented: $quickPopover, arrowEdge: .trailing) {
-                                    quickEntry.padding(8).frame(width: 240)
+                                    quickEntry.padding(8).frame(width: 240).sidebarHintOverlay()
                                         .onAppear { quickFocused = true }
                                 }
                         } else { quickEntry }
@@ -165,9 +180,9 @@ private struct SessionPage<Source: ObservableObject>: View {
                         if work.sidebar != .hidden {
                             Group {
                                 if work.sidebar == .bookmarks {
-                                    BookmarkList(work: work, library: work.library, reportError: showMessage) { editing = $0; panel = .bookmark }
+                                    BookmarkList(work: work, library: work.library, reportError: showMessage) { panel = .bookmark($0) }
                                 }
-                                else if let s, s.endpoint != nil { FilePane(session: s).id(s.id) }
+                                else if let s, s.endpoint != nil { FilePane(session: s, requestKeepaliveChange: { keepaliveChange = s }).id(s.id) }
                                 else { Text(s == nil ? "连接 SSH 后可浏览远程文件" : "本地终端没有 SFTP").foregroundStyle(.secondary).padding(8) }
                             }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading).clipped().contentShape(Rectangle())
                         }
@@ -200,9 +215,7 @@ private struct SessionPage<Source: ObservableObject>: View {
                             Label("首页", systemImage: "house")
                             Spacer()
                         }.padding(.horizontal, 10).frame(height: 28).background(chrome)
-                        HomePage(work: work, library: work.library) { item in
-                            editing = nil; panel = item
-                        }.buttonStyle(.automatic)
+                        HomePage(work: work, library: work.library) { panel = $0 }.buttonStyle(.automatic)
                         .background(Color(hex: light ? 0xf8f9fa : 0x1e1e1e))
                     }
                 }
@@ -211,14 +224,19 @@ private struct SessionPage<Source: ObservableObject>: View {
                 if let s { StatusLine(session: s).id(s.id) }
                 else { Text(homeMessage.isEmpty ? "未连接" : homeMessage).foregroundStyle(.secondary)
                         .padding(.horizontal, 8).frame(maxWidth: .infinity, alignment: .leading) }
-            }.frame(height: 24).background(bodyColor)
+            }.frame(height: 24).background(bodyColor).overlay(alignment: .top) { Divider() }
         }
     }
     private var quickEntry: some View {
         HStack(spacing: 4) {
+            Image(systemName: "bolt.horizontal").foregroundStyle(.secondary).accessibilityHidden(true)
             TextField("快速连接", text: $quick).focused($quickFocused).onSubmit(connect).textFieldStyle(.plain)
-            icon("arrow.right", "SSH 连接") { connect() }.disabled(quick.isEmpty)
-        }.padding(.horizontal, 7)
+                .help("输入 SSH 地址或配置别名，按回车连接")
+            Button(action: connect) { Image(systemName: "arrow.right").frame(minWidth: 17, minHeight: 18) }
+                .disabled(quick.isEmpty).accessibilityLabel("SSH 连接")
+                .sidebarHint(quick.isEmpty ? "快速连接：先输入 SSH 地址" : "连接此 SSH 地址")
+        }.padding(.horizontal, 6).frame(height: 22)
+            .background(.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: 5)).padding(.horizontal, 5)
     }
     private func connect() {
         guard !quick.isEmpty else { return }
@@ -233,17 +251,22 @@ private struct SessionPage<Source: ObservableObject>: View {
 // Tint the native title bar without moving the content or replacing the window controls.
 struct WindowTitleTint: NSViewRepresentable {
     static let defaultContentSize = NSSize(width: 1120, height: 750)
+    let work: Workspace
     let rgb: Int
     final class Anchor: NSView {
+        weak var work: Workspace?
+        @objc private func closing(_ notification: Notification) { work?.closeAll() }
         var rgb: Int?
         private var titleClicks: Any?
         override func viewWillMove(toWindow newWindow: NSWindow?) {
             if let titleClicks { NSEvent.removeMonitor(titleClicks); self.titleClicks = nil }
+            NotificationCenter.default.removeObserver(self, name: NSWindow.willCloseNotification, object: window)
             super.viewWillMove(toWindow: newWindow)
         }
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow(); applyTint()
             guard let window else { return }
+            NotificationCenter.default.addObserver(self, selector: #selector(closing(_:)), name: NSWindow.willCloseNotification, object: window)
             // WindowGroup restores its frame after the content is attached, even when
             // session restoration is disabled. Only correct a screen-filling opening.
             DispatchQueue.main.async { [weak self, weak window] in
@@ -285,8 +308,90 @@ struct WindowTitleTint: NSViewRepresentable {
     }
     func makeNSView(context: Context) -> Anchor { Anchor() }
     func updateNSView(_ view: Anchor, context: Context) {
+        view.work = work
         guard view.rgb != rgb else { return }
         view.rgb = rgb; view.applyTint()
+    }
+}
+
+// Draw one hint above the sidebar's clipping boundary, without intercepting clicks.
+private struct SidebarHintKey: PreferenceKey {
+    struct Hint { let text: String; let bounds: Anchor<CGRect> }
+    static let defaultValue: Hint? = nil
+    static func reduce(value: inout Hint?, nextValue: () -> Hint?) { value = nextValue() ?? value }
+}
+
+// Track the rectangle independently of whether the button can receive clicks.
+struct SidebarHoverRegion: NSViewRepresentable {
+    let change: (Bool, NSView) -> Void
+    final class Region: NSView {
+        var change: ((Bool, NSView) -> Void)?
+        private var shown = false
+        private var pending: Task<Void, Never>?
+        override init(frame: NSRect) {
+            super.init(frame: frame)
+            clipsToBounds = true // Limit .inVisibleRect to the icon, even in an unclipped SwiftUI host.
+            addTrackingArea(NSTrackingArea(rect: .zero, options: [.inVisibleRect, .mouseEnteredAndExited, .activeInActiveApp],
+                                           owner: self, userInfo: nil))
+        }
+        required init?(coder: NSCoder) { nil }
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+        override func mouseEntered(with event: NSEvent) {
+            pending?.cancel()
+            pending = Task { @MainActor [weak self] in
+                do { try await Task.sleep(for: .seconds(1)) } catch { return }
+                guard !Task.isCancelled, let self else { return }
+                pending = nil
+                if window != nil { shown = true; change?(true, self) }
+            }
+        }
+        override func mouseExited(with event: NSEvent) {
+            cancelHint()
+        }
+        override func viewWillMove(toWindow newWindow: NSWindow?) {
+            cancelHint()
+            super.viewWillMove(toWindow: newWindow)
+        }
+        private func cancelHint() {
+            pending?.cancel(); pending = nil
+            if shown { shown = false; change?(false, self) }
+        }
+    }
+    func makeNSView(context: Context) -> Region { Region() }
+    func updateNSView(_ view: Region, context: Context) { view.change = change }
+}
+
+private struct SidebarHint: ViewModifier {
+    let text: String
+    @ViewState private var inside = false
+    func body(content: Content) -> some View {
+        content.background(SidebarHoverRegion { show, _ in inside = show })
+            .anchorPreference(key: SidebarHintKey.self, value: .bounds) {
+                inside ? .init(text: text, bounds: $0) : nil
+            }
+    }
+}
+
+extension View {
+    func sidebarHint(_ text: String) -> some View { modifier(SidebarHint(text: text)) }
+    func sidebarHintOverlay() -> some View {
+        overlayPreferenceValue(SidebarHintKey.self) { hint in
+            if let hint {
+                GeometryReader { proxy in
+                    let rect = proxy[hint.bounds], width = min(290, max(0, proxy.size.width - 8))
+                    let below = rect.maxY + 56 <= proxy.size.height
+                    Text(verbatim: hint.text).font(.system(size: 12)).foregroundStyle(.primary)
+                        .fixedSize(horizontal: false, vertical: true).padding(.horizontal, 7).padding(.vertical, 4)
+                        .background(.background, in: RoundedRectangle(cornerRadius: 5))
+                        .overlay { RoundedRectangle(cornerRadius: 5).strokeBorder(.secondary.opacity(0.45)) }
+                        .frame(width: width, alignment: .leading)
+                        .padding(.leading, max(4, min(rect.minX, proxy.size.width - width - 4)))
+                        .frame(maxHeight: .infinity, alignment: below ? .top : .bottom)
+                        .padding(.top, below ? rect.maxY + 3 : 0)
+                        .padding(.bottom, below ? 0 : proxy.size.height - rect.minY + 3)
+                }.allowsHitTesting(false).accessibilityHidden(true)
+            }
+        }
     }
 }
 
@@ -295,14 +400,18 @@ private func railButton(_ image: String, _ title: String, selected: Bool, action
         Image(systemName: selected ? image + ".fill" : image)
             .symbolRenderingMode(.monochrome).foregroundStyle(.primary)
             .frame(width: 28, height: 28)
-            .background(selected ? Color.primary.opacity(0.12) : .clear)
+            .background { if selected { RoundedRectangle(cornerRadius: 6).fill(.primary.opacity(0.11)).padding(2) } }
             .contentShape(Rectangle())
-    }.buttonStyle(.plain).accessibilityLabel(title).help(title)
+    }.buttonStyle(.plain).accessibilityLabel(title).sidebarHint(title)
+}
+
+func iconButton(_ image: String, _ title: String, _ action: @escaping () -> Void) -> some View {
+    Button(action: action) { Image(systemName: image).frame(minWidth: 17, minHeight: 18) }
+        .accessibilityLabel(title)
 }
 
 func icon(_ image: String, _ title: String, _ action: @escaping () -> Void) -> some View {
-    Button(action: action) { Image(systemName: image).frame(minWidth: 17, minHeight: 18) }
-        .accessibilityLabel(title).help(title)
+    iconButton(image, title, action).sidebarHint(title)
 }
 
 private func toolLabel(_ image: String, _ title: String, selected: Bool = false) -> some View {
@@ -317,7 +426,7 @@ private func toolLabel(_ image: String, _ title: String, selected: Bool = false)
 
 private func tool(_ image: String, _ title: String, active: Bool? = nil, hint: String? = nil, _ action: @escaping () -> Void) -> some View {
     Button(action: action) { toolLabel(image, title, selected: active == true) }
-        .help(hint ?? title).accessibilityLabel(title)
+        .sidebarHint(hint ?? title).accessibilityLabel(title)
         .accessibilityValue(active.map { $0 ? "已开启" : "已关闭" } ?? "")
 }
 
@@ -343,10 +452,11 @@ private struct BookmarkList: View {
                     LazyVStack(alignment: .leading, spacing: 0) {
                         ForEach(library.bookmarks) { b in
                             Label(b.name, systemImage: "terminal").lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
-                                .frame(height: 21).background(selection == b.id ? Color.accentColor.opacity(0.28) : .clear)
+                                .padding(.horizontal, 5).frame(height: 24)
+                                .background(selection == b.id ? Color.accentColor.opacity(0.16) : .clear, in: RoundedRectangle(cornerRadius: 5))
                                 .contentShape(Rectangle())
                                 .onTapGesture(count: 2) { work.add(b.address, bookmark: b) }
-                                .onTapGesture { selection = b.id }
+                                .simultaneousGesture(TapGesture().onEnded { selection = b.id })
                                 .contextMenu {
                                     Button("编辑书签…") { edit(b) }
                                     Button("删除书签", role: .destructive) {

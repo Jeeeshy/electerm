@@ -40,7 +40,7 @@ struct HomePage: View {
                 }
                 ForEach(library.recent, id: \.self) { item in
                     switch item {
-                    case .local: row("本地终端", detail: "", icon: "terminal") { work.add() }
+                    case .local: row(Session.localTitle(Session.localShell()), detail: "", icon: "terminal") { work.add() }
                     case let .address(value): row(value, detail: "", icon: "network") { work.add(value) }
                     case let .bookmark(id):
                         if let b = library.bookmarks.first(where: { $0.id == id }) {
@@ -55,7 +55,7 @@ struct HomePage: View {
     }
     @ViewBuilder private var actions: some View {
         Button { work.add() } label: { Label("新建本地", systemImage: "terminal") }
-        Button { showPanel(.bookmark) } label: { Label("连接 SSH…", systemImage: "network") }
+        Button { showPanel(.bookmark(nil)) } label: { Label("连接 SSH…", systemImage: "network") }
         Menu("书签") {
             ForEach(library.bookmarks) { b in
                 Button(b.name) { work.add(b.address, bookmark: b) }
@@ -74,12 +74,14 @@ struct HomePage: View {
     private func row(_ title: String, detail: String, icon: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             HStack {
-                Image(systemName: icon).frame(width: 20)
+                Image(systemName: icon).font(.system(size: 13, weight: .medium)).frame(width: 25, height: 25)
+                    .background(.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 6))
                 Text(verbatim: title).lineLimit(1)
                 Spacer()
                 Text(verbatim: detail).foregroundStyle(.secondary).lineLimit(1)
                 Image(systemName: "chevron.right").foregroundStyle(.secondary)
-            }.contentShape(Rectangle())
+            }.padding(.horizontal, 8).padding(.vertical, 4)
+                .background(.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 7)).contentShape(Rectangle())
         }.buttonStyle(.plain)
     }
 }

@@ -34,7 +34,7 @@ jobs:
           done
           swift --version
           set -o pipefail
-          sh build-mac.sh --stage-app "$RUNNER_TEMP/Electerm Terminal.app" 2>&1 | tee "$RUNNER_TEMP/native-build.log"
+          sh build-mac.sh --stage-app "$RUNNER_TEMP/electerm.app" 2>&1 | tee "$RUNNER_TEMP/native-build.log"
       - name: Annotate build or test failures
         if: failure()
         run: |
@@ -54,11 +54,11 @@ jobs:
           APPLE_ISSUER_ID: ${{ github.ref == 'refs/heads/master' && secrets.APPLE_ISSUER_ID || '' }}
           REQUIRE_RELEASE: ${{ inputs.publish }}
         run: |
-          name=Electerm-Terminal-mac-arm64
+          name=electerm-mac-arm64
           if [[ "$REQUIRE_RELEASE" == true || -n "${DEVELOPER_ID_P12}${P12_PASSWORD}${APPLE_KEY_P8}${APPLE_KEY_ID}${APPLE_ISSUER_ID}" ]]; then
-            sh package-mac.sh release "$RUNNER_TEMP/Electerm Terminal.app"
+            sh package-mac.sh release "$RUNNER_TEMP/electerm.app"
           else
-            sh package-mac.sh test "$RUNNER_TEMP/Electerm Terminal.app"
+            sh package-mac.sh test "$RUNNER_TEMP/electerm.app"
             name="$name-TEST"
             echo 'Test DMG only: no Apple distribution credentials configured.' >> "$GITHUB_STEP_SUMMARY"
           fi
@@ -71,7 +71,7 @@ jobs:
           if-no-files-found: error
 
   publish:
-    if: inputs.publish && github.ref == 'refs/heads/master' && needs.build.outputs.artifact == 'Electerm-Terminal-mac-arm64'
+    if: inputs.publish && github.ref == 'refs/heads/master' && needs.build.outputs.artifact == 'electerm-mac-arm64'
     needs: build
     runs-on: ubuntu-latest
     permissions:
@@ -79,12 +79,12 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: Electerm-Terminal-mac-arm64
+          name: electerm-mac-arm64
       - name: Publish verified DMG
         env:
           GH_TOKEN: ${{ github.token }}
           BUILD: ${{ needs.build.outputs.version }}
         run: |
-          gh release create "mac-build-$BUILD" Electerm-Terminal-mac-arm64.dmg \
-            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "Electerm Terminal · Build $BUILD" \
+          gh release create "mac-build-$BUILD" electerm-mac-arm64.dmg \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "electerm · Build $BUILD" \
             --notes "Apple Silicon · macOS 14+ · Developer ID signed and notarized."

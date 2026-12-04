@@ -16,6 +16,11 @@ enum Pane { case bookmarks, files, hidden }
     var visibleSessions: [Session] {
         splitIDs.isEmpty ? [current].compactMap { $0 } : splitIDs.compactMap { id in sessions.first { $0.id == id } }
     }
+    private func updateVisibility(from previous: [Session]) {
+        let now = visibleSessions
+        for tab in previous where !now.contains(where: { $0 === tab }) { tab.setPaneVisible(false) }
+        for tab in now { tab.setPaneVisible(true) }
+    }
     @Published private(set) var sidebar: Pane = .bookmarks
     func toggleSidebar(_ choice: Pane) {
         sidebar = sidebar == choice ? .hidden : choice
@@ -49,19 +54,24 @@ enum Pane { case bookmarks, files, hidden }
             }
         }
         if let pane = selected ?? splitIDs.first, let owner = group[pane] { group[s.id] = owner }
+        s.opener = current
         sessions.append(s); choose(s); s.start()
         return s
     }
     func choose(_ s: Session) {
-        if selected == s.id { return }
+        guard sessions.contains(where: { $0 === s }), selected != s.id else { return }
+        let before = visibleSessions
+        var host = splitIDs.isEmpty ? current?.screen.view.superview as? TerminalHost : nil
         if !splitIDs.contains(s.id), let index = splitIDs.firstIndex(where: { group[$0] == group[s.id] }) {
+            host = sessions.first { $0.id == splitIDs[index] }?.screen.view.superview as? TerminalHost
             splitIDs[index] = s.id
         }
         current?.select(false)
         s.setFilesVisible(sidebar == .files)
         selected = s.id; s.select(true)
+        updateVisibility(from: before)
         let view = s.screen.view
-        view.window?.makeFirstResponder(view)
+        if let host { host.mount(view) } else { view.window?.makeFirstResponder(view) }
     }
     @discardableResult func moveTab(_ id: UUID, to target: UUID) -> Bool {
         guard group[id] == group[target], let from = sessions.firstIndex(where: { $0.id == id }),
@@ -71,19 +81,21 @@ enum Pane { case bookmarks, files, hidden }
     }
     func close(_ s: Session) {
         guard let index = sessions.firstIndex(where: { $0.id == s.id }) else { return }
+        let before = visibleSessions
+        defer { updateVisibility(from: before) }
         s.close()
         sessions.remove(at: index)
         let owner = group.removeValue(forKey: s.id)
         var next: UUID?
         if let slot = splitIDs.firstIndex(of: s.id) {
-            if let sibling = sessions.first(where: { group[$0.id] == owner }) {
+            if let sibling = s.opener.flatMap({ tab in sessions.contains(where: { $0 === tab }) && group[tab.id] == owner ? tab : nil })
+                ?? sessions[..<index].last(where: { group[$0.id] == owner }) ?? sessions[index...].first(where: { group[$0.id] == owner }) {
                 splitIDs[slot] = sibling.id; next = sibling.id
             } else { splitIDs.remove(at: slot); next = splitIDs.first }
             if splitIDs.count < 2 { cancelSplit() }
         }
         if sessions.isEmpty { selected = nil }
         else if selected == s.id {
-            selected = nil
             choose(sessions.first { $0.id == next } ?? sessions[min(index, sessions.count - 1)])
         }
     }
@@ -92,6 +104,8 @@ enum Pane { case bookmarks, files, hidden }
         sessions.removeAll(); selected = nil; cancelSplit()
     }
     func cancelSplit() {
+        let before = visibleSessions
+        defer { updateVisibility(from: before) }
         group.removeAll()
         splitIDs = []
     }
@@ -99,6 +113,8 @@ enum Pane { case bookmarks, files, hidden }
         guard (1...4).contains(ids.count), Set(ids).count == ids.count,
               ids.allSatisfy({ id in sessions.contains { $0.id == id } }),
               let first = sessions.first(where: { $0.id == ids[0] }) else { return false }
+        let before = visibleSessions
+        defer { updateVisibility(from: before) }
         if ids.count == 1 { cancelSplit() }
         else if ids != splitIDs {
             let old = group
@@ -128,7 +144,6 @@ private struct TerminalWindow: View {
         ZStack { MainPage(work: work) }
             .frame(minWidth: 620, minHeight: 340)
             .focusedSceneObject(work)
-            .onDisappear { work.closeAll() }
             .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in work.closeAll() }
     }
 }
@@ -166,7 +181,7 @@ private struct TerminalCommands: Commands {
     }
     @NSApplicationDelegateAdaptor(AppDelegate.self) var delegate
     var body: some Scene {
-        WindowGroup("Electerm Terminal", id: "terminal") { TerminalWindow() }
+        WindowGroup("electerm", id: "terminal") { TerminalWindow() }
             .defaultSize(WindowTitleTint.defaultContentSize)
             .commands { TerminalCommands() }
     }

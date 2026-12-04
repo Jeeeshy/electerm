@@ -44,7 +44,7 @@ private struct Reader {
     let data: Data
     var pos = 0
     private mutating func consume(_ count: Int) throws -> Range<Int> {
-        guard count <= data.count - pos else { throw TerminalError("Incomplete SFTP response") }
+        guard count <= data.count - pos else { throw TerminalError("SFTP 响应不完整") }
         defer { pos += count }
         return pos..<pos + count
     }
@@ -58,7 +58,7 @@ private struct Reader {
     mutating func skipField() throws { let n = try number(); _ = try consume(Int(n)) }
     mutating func string() throws -> String {
         let n = try number(), range = try consume(Int(n))
-        guard let s = String(bytes: data[range], encoding: .utf8) else { throw TerminalError("Non-UTF-8 filename") }
+        guard let s = String(bytes: data[range], encoding: .utf8) else { throw TerminalError("文件名不是有效的 UTF-8 文本") }
         return s
     }
     mutating func attributes(_ name: String) throws -> RemoteFile {
@@ -76,27 +76,15 @@ private struct Reader {
     }
 }
 
-// Browsing reuses one SFTP subsystem; transfers have separate channels so a large
-// transfer cannot hold up navigation. Call withClient only from background queues.
+// Only live operations own a subsystem. A visible, idle listing owns no SSH child.
 final class DirectoryChannel {
+    private let lock = NSLock() // Serialize navigation and cwd reads, independently of transfers.
     private let makeClient: (TransferControl?) throws -> SFTP
-    private var client: SFTP?
-    private let lock = NSLock()
     init(_ makeClient: @escaping (TransferControl?) throws -> SFTP) { self.makeClient = makeClient }
 
     func openTransfer(_ control: TransferControl) throws -> SFTP { try makeClient(control) }
-
     func withClient<T>(_ body: (SFTP) throws -> T) throws -> T {
-        try lock.withLock {
-            do {
-                let current = try client ?? makeClient(nil)
-                client = current
-                return try body(current)
-            } catch {
-                if !(error is SFTPStatusError) { client = nil }
-                throw error
-            }
-        }
+        try lock.withLock { try body(makeClient(nil)) }
     }
 }
 
@@ -126,7 +114,7 @@ final class SFTP {
             try send(hello)
             var reply = Reader(data: try packet())
             guard try reply.take(1) == Data([2]), try reply.number() == 3 else {
-                throw TerminalError("Server does not support SFTP version 3")
+                throw TerminalError("服务器不支持 SFTP 第 3 版")
             }
         } catch { stop(); throw error }
     }
@@ -145,7 +133,7 @@ final class SFTP {
         var data = Data()
         while data.count < n {
             guard let bytes = try output.fileHandleForReading.read(upToCount: n - data.count), !bytes.isEmpty else {
-                throw TerminalError("SFTP channel closed")
+                throw TerminalError("SFTP 通道已关闭")
             }
             data.append(bytes)
         }
@@ -154,7 +142,7 @@ final class SFTP {
     private func packet() throws -> Data {
         var header = Reader(data: try read(4))
         let n = try header.number()
-        guard n > 0, n <= 4_194_304 else { throw TerminalError("Invalid SFTP packet length") }
+        guard n > 0, n <= 4_194_304 else { throw TerminalError("SFTP 数据包长度无效") }
         return try read(Int(n))
     }
     private func request(_ type: UInt8, _ expected: UInt8, _ payload: Data, eof: Bool = false) throws -> Reader? {
@@ -163,16 +151,26 @@ final class SFTP {
         try send(body)
         var result = Reader(data: try packet())
         let tag = try result.take(1).first!
-        guard try result.number() == id else { throw TerminalError("Unexpected SFTP response ID") }
+        guard try result.number() == id else { throw TerminalError("SFTP 响应编号与请求不符") }
         if tag == 101 {
             let code = try result.number()
             if eof && code == 1 { return nil }
             if code != 0 {
                 let reason = try result.string()
-                throw SFTPStatusError(errorDescription: reason.isEmpty ? "SFTP 错误码 \(code)" : "\(reason)（SFTP \(code)）")
+                let message: String
+                switch code {
+                case 1: message = "已到文件末尾"
+                case 2: message = "文件或目录不存在"
+                case 3: message = "权限不足"
+                case 5: message = "请求格式错误"
+                case 6, 7: message = "连接已断开"
+                case 8: message = "服务器不支持此操作"
+                default: message = "操作失败"
+                }
+                throw SFTPStatusError(errorDescription: "\(message)（SFTP \(code)）" + (reason.isEmpty ? "" : "：\(reason)"))
             }
         }
-        guard tag == expected else { throw TerminalError("Unexpected SFTP response \(tag)") }
+        guard tag == expected else { throw TerminalError("未预期的 SFTP 响应类型：\(tag)") }
         return result
     }
     private func field(_ bytes: Data) -> Data { var d = Data(); d.field(bytes); return d }
@@ -180,7 +178,7 @@ final class SFTP {
     private func close(_ h: Data) throws { _ = try request(4, 101, field(h)) }
     func resolve(_ name: String) throws -> String {
         var real = try request(16, 104, path(name))!
-        guard try real.number() == 1 else { throw TerminalError("Cannot resolve remote directory") }
+        guard try real.number() == 1 else { throw TerminalError("无法解析远程目录") }
         return try real.string()
     }
     func list(_ name: String) throws -> (String, [RemoteFile]) {
@@ -201,14 +199,14 @@ final class SFTP {
             let n = try result.number()
             guard n > 0 else { return false }
             entries += Int(n)
-            guard entries <= 100_000 else { throw TerminalError("Remote directory exceeds the listing limit") }
+            guard entries <= 100_000 else { throw TerminalError("远程目录条目过多，无法完整列出") }
             for _ in 0..<n {
                 let name = try result.string()
                 try result.skipField()
                 let item = try result.attributes(name)
                 guard !name.isEmpty, name != ".", name != "..", !name.contains("/"), !name.contains("\0") else { continue }
                 nameBytes += name.utf8.count
-                guard nameBytes <= 8_388_608 else { throw TerminalError("Remote filenames exceed the listing limit") }
+                guard nameBytes <= 8_388_608 else { throw TerminalError("远程目录中的文件名总长度超过限制") }
                 try visit(item)
             }
             return true
@@ -333,7 +331,7 @@ final class SFTP {
                     part.number(32768)
                     guard var reply = try request(5, 103, part, eof: true) else { return false }
                     let data = try reply.field()
-                    guard !data.isEmpty && data.count <= 32768 else { throw TerminalError("Invalid SFTP read") }
+                    guard !data.isEmpty && data.count <= 32768 else { throw TerminalError("SFTP 返回的文件数据长度无效") }
                     try file.write(contentsOf: data)
                     offset += UInt64(data.count)
                 }

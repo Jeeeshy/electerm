@@ -28,8 +28,8 @@ struct TransferCard: View {
                 HStack {
                     Text(verbatim: "\(t.direction) · \(t.name)").lineLimit(1).truncationMode(.middle).help(t.name)
                     Spacer(minLength: 2)
-                    if case .active = t.phase { icon("xmark.circle", "取消传输", cancel) }
-                    else { icon("xmark", "关闭传输结果") { status.snapshot = nil } }
+                    if case .active = t.phase { iconButton("xmark.circle", "取消传输", cancel).sidebarHint("取消传输") }
+                    else { iconButton("xmark", "关闭传输结果") { status.snapshot = nil }.sidebarHint("关闭传输结果") }
                 }
                 details(t)
             }.padding(.vertical, 5).frame(maxWidth: .infinity, alignment: .leading)

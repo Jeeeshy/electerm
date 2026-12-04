@@ -5,12 +5,11 @@ import SwiftTerm
     let view: NativeTerminal
     var cols: Int { view.terminalDimensions.cols }
     var rows: Int { view.terminalDimensions.rows }
-    private var nextDirectory: String?, nextPID: Int?
+    private let reported = DirectoryReport()
     var directory: ((String) -> Void)?
-    var shellReady: ((Int) -> Void)?
     private static let ansi = [
-        0x1e1e1e, 0xff6060, 0x0eb16c, 0xbebe12, 0x1296be, 0xff4dff, 0x54ccef, 0xcccccc,
-        0x808080, 0xff8080, 0x18ed93, 0xdedc12, 0x1bbae9, 0xff7dff, 0x8eddf4, 0xcccccc
+        0x1e1e1e, 0xff6060, 0x0eb16c, 0xbebe12, 0x81add9, 0xff4dff, 0x54ccef, 0xcccccc,
+        0x808080, 0xff8080, 0x18ed93, 0xdedc12, 0xa1c6e9, 0xff7dff, 0x8eddf4, 0xcccccc
     ]
 
     private static let lightANSI = [
@@ -38,31 +37,8 @@ import SwiftTerm
         view.linkReporting = .none
         setTheme(light: InterfaceTheme.initiallyLight)
         view.terminalDelegate = self
-        view.configureShellEvents { [weak self] code, bytes in
-            guard let self, let text = String(bytes: bytes, encoding: .utf8) else { return }
-            switch code {
-            case 7:
-                guard text.hasPrefix("file://"), let slash = text.dropFirst(7).firstIndex(of: "/"),
-                      let path = text[slash...].removingPercentEncoding else { return }
-                record(path)
-            case 633:
-                guard text.hasPrefix("P;Cwd=/") else { return }
-                var rest = text.dropFirst(6), path = ""
-                while !rest.isEmpty {
-                    if rest.hasPrefix("\\\\") { path.append("\\"); rest = rest.dropFirst(2) }
-                    else if rest.hasPrefix("\\x3b") { path.append(";"); rest = rest.dropFirst(4) }
-                    else { path.append(rest.removeFirst()) }
-                }
-                record(path)
-            case 777:
-                guard text.hasPrefix("electerm-shell;") else { return }
-                let number = text.dropFirst("electerm-shell;".count), digits = number.utf8
-                if (1...9).contains(digits.count), digits.first != 48, digits.allSatisfy({ (48...57).contains($0) }) {
-                    nextPID = Int(number)
-                }
-            default: break
-            }
-        }
+        let reported = self.reported
+        view.configureShellEvents { code, bytes in reported.parse(code, bytes) }
     }
     private var lightPalette: Bool?
     func setTheme(light: Bool) {
@@ -71,26 +47,25 @@ import SwiftTerm
         view.nativeForegroundColor = NSColor(rgb: light ? 0x22262b : 0xececec)
         view.nativeBackgroundColor = NSColor(rgb: light ? 0xf8f9fa : 0x1e1e1e)
         view.caretColor = NSColor(rgb: light ? 0x344859 : 0xb4b4c0)
-        view.installColors((light ? Self.lightANSI : Self.ansi).map {
+        view.installShellColors((light ? Self.lightANSI : Self.ansi).map {
             SwiftTerm.Color(red8: UInt16($0 >> 16), green8: UInt16(($0 >> 8) & 255), blue8: UInt16($0 & 255))
-        })
+        }, softenDirectoryBlue: !light)
         view.updateColorScheme(light ? .light : .dark)
         view.needsDisplay = true
     }
     func setCursor(_ name: String) {
         if let style = CursorStyle(tagName: name) { view.setCursorStyle(style) }
     }
-    private func record(_ path: String) {
-        if path.hasPrefix("/"), path.rangeOfCharacter(from: .controlCharacters) == nil { nextDirectory = path }
-    }
     func receive(_ data: Data) {
-        view.feed(byteArray: Array(data)[...])
-        if let pid = nextPID { nextPID = nil; shellReady?(pid) }
-        if let path = nextDirectory { nextDirectory = nil; directory?(path) }
+        view.feed(byteArray: Array(data)[...]); deliverDirectory()
     }
+    func deliverDirectory() {
+        if let path = reported.take() { directory?(path) }
+    }
+    func discardDirectory() { _ = reported.take() }
     func ended(_ reason: String) {
         view.finishShell()
-        view.feed(text: "\r\n[Session ended: \(reason). Press R to reconnect.]\r\n")
+        view.feed(text: "\r\n[会话结束：\(reason)。\u{1b}[1;31m按 R 重新连接。\u{1b}[0m]\r\n")
     }
     func setWrap(_ enabled: Bool) { view.setShellWrap(enabled) }
     func find(_ text: String) -> Bool {
@@ -111,4 +86,34 @@ import SwiftTerm
     func requestOpenLink(source: SwiftTerm.TerminalView, request: TerminalLinkRequest) {}
     func clipboardCopy(source: SwiftTerm.TerminalView, content: Data) {}
     func clipboardRead(source: SwiftTerm.TerminalView) -> Data? { nil }
+}
+
+// OSC handlers run under the terminal lock, on the thread feeding this screen.
+private final class DirectoryReport: @unchecked Sendable {
+    private let lock = NSLock()
+    private var latest: String?
+    func take() -> String? { lock.withLock { defer { latest = nil }; return latest } }
+    private func record(_ path: String) {
+        guard path.hasPrefix("/"), path.rangeOfCharacter(from: .controlCharacters) == nil else { return }
+        lock.withLock { latest = path }
+    }
+    func parse(_ code: Int, _ bytes: ArraySlice<UInt8>) {
+        guard let text = String(bytes: bytes, encoding: .utf8) else { return }
+        switch code {
+        case 7:
+            guard text.hasPrefix("file://"), let slash = text.dropFirst(7).firstIndex(of: "/"),
+                  let path = text[slash...].removingPercentEncoding else { return }
+            record(path)
+        case 633:
+            guard text.hasPrefix("P;Cwd=/") else { return }
+            var rest = text.dropFirst(6), path = ""
+            while !rest.isEmpty {
+                if rest.hasPrefix("\\\\") { path.append("\\"); rest = rest.dropFirst(2) }
+                else if rest.hasPrefix("\\x3b") { path.append(";"); rest = rest.dropFirst(4) }
+                else { path.append(rest.removeFirst()) }
+            }
+            record(path)
+        default: break
+        }
+    }
 }

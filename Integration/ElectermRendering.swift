@@ -33,6 +33,23 @@ extension TerminalView.ViewLineSegmentBuilder {
 }
 
 extension TerminalView {
+    // Slot 27 is xterm's saturated #005fff, commonly used by ls for directories.
+    public func installShellColors(_ base: [Color], softenDirectoryBlue: Bool) {
+        guard base.count == 16 else { return }
+        withTerminal { terminal in
+            terminal.installPalette(colors: base)
+            if softenDirectoryBlue {
+                terminal.defaultAnsiColors[27] = base[4]
+                terminal.ansiColors = terminal.defaultAnsiColors
+            }
+            colors = Array(repeating: nil, count: 256)
+            colorsChangedLocked()
+        }
+    }
+
+    // A newly mounted tab may receive its prompt before its display link delivers any ticks.
+    public func presentShellFrame() { frameDriver.requestImmediateTick() }
+
     public func setShellWrap(_ enabled: Bool) { withTerminal { $0.setWraparound(enabled) } }
 
     public func finishShell() {
@@ -55,13 +72,13 @@ extension TerminalView {
         }
     }
 
-    /// The app feeds on the main thread. Do not call back into the view while inside the parser lock.
-    public func configureShellEvents(_ event: @escaping (Int, ArraySlice<UInt8>) -> Void) {
+    /// Do not call back into the view while inside the parser lock.
+    public func configureShellEvents(_ event: @escaping @Sendable (Int, ArraySlice<UInt8>) -> Void) {
         withTerminal { terminal in
-            for code in [7, 633, 777] {
+            for code in [7, 633] {
                 terminal.registerOscHandler(code: code) { event(code, $0) }
             }
-            for code in [0, 1, 2, 6, 8, 9, 52, 133, 1337, 5522, 7501] {
+            for code in [0, 1, 2, 6, 8, 9, 52, 133, 777, 1337, 5522, 7501] {
                 terminal.registerOscHandler(code: code) { _ in }
             }
         }
